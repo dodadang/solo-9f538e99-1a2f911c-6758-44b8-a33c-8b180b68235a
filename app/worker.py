@@ -25,6 +25,7 @@ it to the last *confirmed* round (possibly discarding an unconfirmed commit).
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import signal
 import time
@@ -239,6 +240,48 @@ async def health() -> Dict[str, Any]:
         "uptime": round(time.time() - STATE.started_at, 3),
         "pid": os.getpid(),
     }
+
+
+@app.get("/inspect")
+async def inspect_durable() -> Dict[str, Any]:
+    """Read-only inspection of what is actually *on disk* right now.
+
+    Used by the coordinator's replica verification. Deliberately:
+
+    * never fenced by task_id/generation - after a fault the restarted worker
+      is generation-neutral, and verification must still work;
+    * never delayed by the injected artificial latency - a 120 s fault-drill
+      delay must not turn a readable replica into "cannot determine";
+    * strictly read-only: it only opens the durable files and changes nothing,
+      so training can continue concurrently, and every file is independently
+      atomic (temp+fsync+rename), so no half-written or mixed-round snapshot
+      can be observed.
+    """
+    out: Dict[str, Any] = {
+        "worker_id": WORKER_ID, "alive": True,
+        "pid": os.getpid(), "active_gen": STATE.gen,
+        "in_memory_round": STATE.round,
+    }
+
+    def _read(path: str) -> tuple[Any, Optional[str]]:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f), None
+        except FileNotFoundError:
+            return None, "file not found"
+        except (OSError, json.JSONDecodeError) as exc:
+            return None, f"{type(exc).__name__}: {exc}"
+
+    for key, path, err_key in (("shard", SHARD_PATH, "shard_error"),
+                               ("state", STATE_PATH, "state_error")):
+        doc, err = _read(path)
+        out[key] = doc
+        out[err_key] = err
+        try:
+            out[f"{key}_mtime_ms"] = int(os.stat(path).st_mtime * 1000)
+        except OSError:
+            out[f"{key}_mtime_ms"] = None
+    return out
 
 
 @app.post("/load")

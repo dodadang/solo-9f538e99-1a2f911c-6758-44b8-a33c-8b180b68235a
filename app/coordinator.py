@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
-import json
 import os
 import time
 import uuid
@@ -36,6 +35,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 import lrmath
+import verify as verifylib
 from storage import (atomic_write_json, exists,
                      if_exists_read_json, read_json)
 
@@ -196,6 +196,24 @@ async def worker_health(worker_id: str) -> Dict[str, Any]:
         CTX.worker_live[worker_id] = True
         return r.json()
     except Exception as exc:  # noqa: BLE001 - surfaced as status field
+        CTX.worker_live[worker_id] = False
+        return {"worker_id": worker_id, "alive": False, "error": str(exc)}
+
+
+async def worker_inspect(worker_id: str) -> Optional[Dict[str, Any]]:
+    """Fetch the worker's on-disk snapshot, or None when unreachable.
+
+    Uses a GET (no protocol side effects) and a generous timeout because the
+    worker may be genuinely slow while handling an in-flight training round;
+    the worker's /inspect itself never applies the injected artificial delay.
+    """
+    try:
+        r = await httpc().get(WORKERS[worker_id] + "/inspect",
+                              timeout=httpx.Timeout(25.0, connect=5.0))
+        r.raise_for_status()
+        CTX.worker_live[worker_id] = True
+        return r.json()
+    except Exception as exc:  # noqa: BLE001 - verdict becomes "unknown"
         CTX.worker_live[worker_id] = False
         return {"worker_id": worker_id, "alive": False, "error": str(exc)}
 
@@ -543,4 +561,65 @@ async def reference() -> JSONResponse:
         "weights": [lrmath.to_list(w) for w in ws],
         "momentum": [lrmath.to_list(v) for v in vs],
         "loss": losses,
+    })
+
+
+# ==================================================== replica verification
+@app.post("/api/verify")
+async def verify_replicas() -> JSONResponse:
+    """Read-only durability verification of both worker replicas.
+
+    The baseline is the *accepted* task (original shards) and the *currently
+    confirmed* round, both re-read from durable files here so a round that
+    confirms while verification is in flight cannot splice two different
+    baselines together. Every worker snapshot is then checked against the
+    training result of the round it itself claims. Nothing is written and no
+    training state is touched; the normal resume flow stays fully usable.
+    """
+    # Re-read durable truth rather than the mutable in-memory copies.
+    job = if_exists_read_json(JOB_PATH)
+    status = if_exists_read_json(STATUS_PATH)
+    if job is None or status is None:
+        raise HTTPException(404, "no accepted training task; nothing to verify")
+    confirmed_round = int(status["confirmed_round"])
+    task_id = job["task_id"]
+
+    # Reference trajectory over the ORIGINAL accepted dataset: the expected
+    # w/v result for every round 0..rounds.
+    x = np.asarray(job["x"], dtype=np.float64)
+    y = np.asarray(job["y"], dtype=np.float64)
+    ref_ws, ref_vs, ref_losses = lrmath.reference_train(x, y, int(job["rounds"]))
+    ref_w = [lrmath.to_list(w) for w in ref_ws]
+    ref_v = [lrmath.to_list(v) for v in ref_vs]
+
+    # One parallel snapshot fetch per worker; an unreachable worker becomes a
+    # structured "unknown" verdict instead of failing the whole verification.
+    worker_ids = list(WORKERS)
+    snapshots = dict(zip(
+        worker_ids,
+        await asyncio.gather(*(worker_inspect(w) for w in worker_ids))))
+
+    results = [
+        verifylib.classify_replica(
+            wid, snapshots[wid], job, ref_w, ref_v, confirmed_round)
+        for wid in worker_ids
+    ]
+    counts = verifylib.summarize(results)
+    overall = (
+        "anomaly" if counts["anomaly"] else
+        "unknown" if counts["unknown"] else
+        "unconfirmed" if counts["unconfirmed"] else "consistent"
+    )
+    return JSONResponse({
+        "task_id": task_id,
+        "baseline_confirmed_round": confirmed_round,
+        "baseline_gen": status.get("gen"),
+        "total_rounds": int(job["rounds"]),
+        "reference_loss_confirmed": ref_losses[confirmed_round],
+        "verified_at": now_ms(),
+        "read_only": True,
+        "overall": overall,
+        "summary": counts,
+        "workers": {r["worker_id"]: r for r in results},
+        "snapshots": snapshots,
     })

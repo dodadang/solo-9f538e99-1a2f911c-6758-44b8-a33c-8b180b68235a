@@ -40,6 +40,18 @@
   .pill.paused,.pill.preparing { background:#4a3a12; color:var(--warn); }
   .pill.completed { background:#13402d; color:var(--ok); }
   .pill.idle { background:#2a3550; color:var(--muted); }
+  .pill.consistent { background:#13402d; color:var(--ok); }
+  .pill.unconfirmed { background:#4a3a12; color:var(--warn); }
+  .pill.anomaly { background:#4d1f26; color:var(--bad); }
+  .pill.unknown { background:#2a3550; color:var(--muted); }
+  .vcard { border:1px solid var(--line); border-radius:10px; padding:12px;
+           margin-top:10px; background:#121a2b; }
+  .vcard h3 { margin:0 0 8px; font-size:13px; display:flex;
+              justify-content:space-between; align-items:center; gap:8px;}
+  .vcard ul { margin:6px 0 0; padding-left:18px; }
+  .vcard li { font-size:12px; color:#b8c6e0; margin:3px 0; }
+  .mono { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:11px;
+          color:var(--muted); word-break:break-all; }
   .dot { display:inline-block; width:9px; height:9px; border-radius:50%;
          margin-right:6px; }
   .dot.up { background:var(--ok); } .dot.down { background:var(--bad); }
@@ -112,6 +124,17 @@
       </div>
       <div class="hint">强杀后容器入口守护会重启进程；守护内旧 generation 消息将被拒绝（409）。</div>
     </div>
+
+    <div class="card" style="margin-top:18px">
+      <h2>4 · 核验副本（只读，不改变训练）</h2>
+      <div class="row">
+        <button id="btnVerify">核验副本</button>
+      </div>
+      <div class="hint">以受理时任务（原始分片）与当前已确认轮为基准，读取两侧已落盘的
+        分片、轮次、w/v，逐位核对参考轨迹对应轮次。核验期间训练可继续；
+        无法取得有效快照时报告“暂无法判断”，绝不跨任务/代/轮拼接结论。</div>
+      <div class="err" id="verifyErr"></div>
+    </div>
   </section>
 
   <section>
@@ -136,6 +159,12 @@
           <div class="kv" id="w2kv"></div>
         </div>
       </div>
+    </div>
+
+    <div class="card" style="margin-top:18px">
+      <h2>副本核验结果</h2>
+      <div id="verifyBox" class="hint">尚未核验。故障后点左侧“核验副本”，
+        分别判断两个 worker 的持久副本：一致 / 未确认更新 / 异常 / 暂无法判断。</div>
     </div>
 
     <div class="card" style="margin-top:18px">
@@ -296,6 +325,64 @@ $("btnKill1").onclick = async()=>{ await post("/api/workers/worker1/kill");
   pushLog("已强杀 worker1（SIGKILL）"); poll(); };
 $("btnKill2").onclick = async()=>{ await post("/api/workers/worker2/kill");
   pushLog("已强杀 worker2（SIGKILL）"); poll(); };
+
+const VERDICT_TEXT = {
+  consistent: "一致", unconfirmed: "未确认更新",
+  anomaly: "异常", unknown: "暂无法判断",
+};
+const OVERALL_TEXT = {
+  consistent: "两侧副本均一致",
+  unconfirmed: "存在未确认更新（可恢复）",
+  anomaly: "发现异常副本",
+  unknown: "存在暂无法判断的副本",
+};
+async function runVerify() {
+  $("verifyErr").textContent = "核验中：读取两侧落盘快照并与参考轨迹核对…";
+  try {
+    const d = await post("/api/verify");
+    $("verifyErr").textContent = "";
+    renderVerify(d);
+    pushLog(`副本核验完成：${OVERALL_TEXT[d.overall] || d.overall}`
+      + `（基准确认轮 ${d.baseline_confirmed_round}）`);
+  } catch(e) {
+    $("verifyErr").textContent = "核验失败：" + e.message;
+  }
+}
+function renderVerify(d) {
+  const rows = ["worker1","worker2"].map(wid => {
+    const r = d.workers[wid];
+    const det = r.details || {};
+    const checked = (r.checked_round === null || r.checked_round === undefined)
+      ? "—" : `第 ${r.checked_round} 轮`;
+    const genTxt = (det.persisted_gen === null || det.persisted_gen === undefined)
+      ? "—" : det.persisted_gen;
+    return `<div class="vcard">
+      <h3><span>${wid} 的持久副本</span>
+        <span class="pill ${r.verdict}">${VERDICT_TEXT[r.verdict]||r.verdict}</span></h3>
+      <div class="kv">
+        <div class="k">所核轮次</div><div>${checked}
+          （基准确认轮：第 ${r.confirmed_round} 轮）</div>
+        <div class="k">落盘分片</div>
+        <div>${det.shard_rows!==undefined ? det.shard_rows+" 行（与受理原始分片核对）" : "—"}</div>
+        <div class="k">落盘 generation</div><div>${genTxt}</div>
+        <div class="k">判定代码</div>
+        <div class="mono">${(r.codes||[]).join(", ")||"—"}</div>
+      </div>
+      <ul>${(r.reasons||[]).map(t=>`<li>${t}</li>`).join("")}</ul>
+    </div>`;
+  }).join("");
+  $("verifyBox").innerHTML = `
+    <div class="row" style="margin-bottom:8px">
+      <span class="pill ${d.overall}">${OVERALL_TEXT[d.overall]||d.overall}</span>
+      <span class="hint" style="margin:0">任务 ${d.task_id.slice(0,8)} ·
+        基准已确认轮 ${d.baseline_confirmed_round}/${d.total_rounds} ·
+        基准代 gen=${d.baseline_gen ?? "—"} ·
+        参考轨迹确认轮损失 ${fmt(d.reference_loss_confirmed)} ·
+        ${new Date(d.verified_at).toLocaleTimeString()} · 只读核验</span>
+    </div>
+    <div class="grid2">${rows}</div>`;
+}
+$("btnVerify").onclick = runVerify;
 
 poll();
 pollTimer = setInterval(poll, 1200);
